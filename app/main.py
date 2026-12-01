@@ -14,10 +14,12 @@ from . import dataset, reference
 from .coordinator import (
     MAX_WORKERS,
     Run,
+    cancel_run,
     resize_workers,
     set_hold,
     submit_report,
 )
+from .quota import quota
 from .worker import Assignment, build_report
 
 app = FastAPI(
@@ -25,9 +27,10 @@ app = FastAPI(
     description=(
         "Training drill: fixed global sample order, whole-batch gradient "
         "updates, simulated workers that can be resized mid-batch, one report "
-        "slice may be withheld, and late/stale reports are ignored."
+        "slice may be withheld, late/stale reports are ignored, and a "
+        "process-wide sample quota is reserved per whole batch."
     ),
-    version="1.0.0",
+    version="1.1.0",
 )
 
 _runs: Dict[str, Run] = {}
@@ -43,6 +46,10 @@ _run_ids = itertools.count(1)
 class CreateRunRequest(BaseModel):
     num_workers: int = Field(default=MAX_WORKERS, ge=1, le=MAX_WORKERS)
     learning_rate: float = Field(default=0.5, gt=0.0, le=2.0)
+    use_quota: bool = Field(
+        default=False,
+        description="Join the process-wide sample quota and reserve per whole batch.",
+    )
 
 
 class ResizeRequest(BaseModel):
@@ -88,7 +95,7 @@ def _roundtrip(run: Run) -> None:
     whose attempt was superseded by a resize is skipped, and a rejected (409)
     report is dropped as a late reply.
     """
-    if run.finished:
+    if run.finished or run.cancelled or run.quota_blocked:
         return
     leases = [
         Assignment(
@@ -115,7 +122,17 @@ def _roundtrip(run: Run) -> None:
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "max_workers": MAX_WORKERS}
+    return {
+        "status": "ok",
+        "max_workers": MAX_WORKERS,
+        "sample_quota_limit": quota.limit,
+    }
+
+
+@app.get("/quota")
+def get_quota():
+    """Process-wide sample budget: limit, reserved, used, remaining balance."""
+    return quota.snapshot()
 
 
 @app.get("/dataset")
@@ -167,7 +184,11 @@ def create_run(req: CreateRunRequest):
             run_id=run_id,
             num_workers=req.num_workers,
             learning_rate=req.learning_rate,
+            quota_enrolled=req.use_quota,
         )
+        # prepare_batch() reserves the whole first batch before any slice is
+        # dispatched; a budget shortfall leaves the run quota_blocked (still
+        # 201 — the job exists and can retry its original batch later).
         run.prepare_batch(0)
         _runs[run_id] = run
     return run.public_state()
@@ -187,11 +208,24 @@ def assign(run_id: str, req: AssignRequest):
     Leases are created by the coordinator when a batch is prepared or resized;
     this endpoint simply hands them back so simulated workers know what to
     compute.  Submitting a lease with a stale attempt is rejected by /report.
+    Manual assignment and automatic training share the same quota rules: a
+    blocked batch answers 503 with the quota gap so the caller can retry.
     """
     run = _get_run(run_id)
     with run.lock:
+        if run.cancelled:
+            raise HTTPException(status_code=409, detail="run has been cancelled")
         if run.finished:
             return {"finished": True, "assignment": None}
+        if run.quota_blocked:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "reason": "sample_quota_exhausted",
+                    **(run.last_quota_error or {}),
+                },
+                headers={"Retry-After": "5"},
+            )
         wanted = run.batch_index if req.batch_id is None else req.batch_id
         if wanted != run.batch_index:
             raise HTTPException(status_code=409, detail="stale batch")
@@ -252,6 +286,27 @@ def resize(run_id: str, req: ResizeRequest):
     return result
 
 
+@app.post("/runs/{run_id}/retry_quota")
+def retry_quota(run_id: str):
+    """Retry reserving the original batch after a sample-quota shortfall."""
+    run = _get_run(run_id)
+    with run.lock:
+        result = run.retry_quota()
+        result["state"] = run.public_state()
+        return result
+
+
+@app.post("/runs/{run_id}/cancel")
+def cancel(run_id: str):
+    """Cancel the job and release its uncommitted batch reservations."""
+    run = _get_run(run_id)
+    with run.lock:
+        result = cancel_run(run)
+        result["state"] = run.public_state()
+        result["quota"] = quota.snapshot()
+        return result
+
+
 @app.post("/runs/{run_id}/step")
 def step(run_id: str):
     """Run one simulated worker round-trip (both worker types).
@@ -259,14 +314,15 @@ def step(run_id: str):
     Convenience for the drill / example scripts: all currently leased slices
     are computed and reported.  Slices held back are not reported; a stale
     lease produces a 409 that is silently dropped, exactly like a late reply.
+    A quota-blocked or cancelled run simply returns its state unchanged, so
+    automatic training follows the same quota rules as manual assignment.
     """
     run = _get_run(run_id)
     with run.lock:
-        state = _roundtrip(run)
-        if run.finished:
+        _roundtrip(run)
+        if run.finished and run.verification is None:
             run.verification = reference.verify(run)
-            state["verification"] = run.verification
-    return state
+        return run.public_state()
 
 
 @app.post("/runs/{run_id}/run_to_completion")

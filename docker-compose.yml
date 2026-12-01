@@ -3,6 +3,9 @@ services:
     build: .
     ports:
       - "8000:8000"
+    environment:
+      # Process-wide total sample budget, read once at service startup.
+      SAMPLE_QUOTA: "12"
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     healthcheck:
       test:
@@ -22,4 +25,14 @@ services:
     environment:
       COORDINATOR_URL: http://coordinator:8000
     command: ["python", "-m", "app.drill_client", "--base-url", "http://coordinator:8000"]
+    restart: "no"
+
+  quota-demo:
+    build: .
+    depends_on:
+      coordinator:
+        condition: service_healthy
+    environment:
+      COORDINATOR_URL: http://coordinator:8000
+    command: ["python", "-m", "app.quota_demo", "--base-url", "http://coordinator:8000"]
     restart: "no"

@@ -27,6 +27,7 @@ from .model import (
     slice_gradient,
     WEIGHT_LEN,
 )
+from .quota import QuotaExceeded, quota
 
 MAX_WORKERS = 3
 LEARNING_RATE = 0.5
@@ -75,11 +76,25 @@ class Run:
     held_reports: int = 0
     finished: bool = False
     verification: Optional[dict] = None
+    # Sample-quota participation.  An enrolled run reserves every whole batch
+    # against the process-wide budget before its first slice is dispatched.
+    quota_enrolled: bool = False
+    # True while the current batch could not be reserved (and therefore has no
+    # shards / leases).  Cleared by a successful retry_quota().
+    quota_blocked: bool = False
+    last_quota_error: Optional[dict] = None
+    # Cancellation is terminal: reservations are released and later reports
+    # from in-flight workers are rejected.
+    cancelled: bool = False
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     # ----- derived helpers -------------------------------------------------
     def active_workers(self) -> List[str]:
         return [f"worker-{i}" for i in range(self.num_workers)]
+
+    def current_batch_size(self) -> int:
+        start, end = dataset.BATCH_BOUNDARIES[self.batch_index]
+        return end - start
 
     def current_batch(self):
         if self.batch_index >= len(dataset.BATCH_BOUNDARIES):
@@ -93,8 +108,80 @@ class Run:
         raise HTTPException(status_code=404, detail=f"unknown shard {shard_id!r}")
 
     def prepare_batch(self, batch_index: int) -> None:
-        start, _ = dataset.BATCH_BOUNDARIES[batch_index]
+        """Prepare a batch: reserve its whole-batch quota, then dispatch shards.
+
+        For quota-enrolled runs the reservation for the *entire* batch happens
+        before any slice is leased.  If the budget cannot cover the batch the
+        run is left ``quota_blocked`` with no shards and no leases, so no work
+        is dispatched until :meth:`retry_quota` succeeds.
+        """
         self.batch_index = batch_index
+        self.shards = []
+        if self.quota_enrolled:
+            amount = self.current_batch_size()
+            try:
+                quota.reserve(self.run_id, batch_index, amount)
+            except QuotaExceeded as exc:
+                self.quota_blocked = True
+                self.last_quota_error = {
+                    "reason": "sample_quota_exhausted",
+                    "batch_id": batch_index,
+                    "requested": exc.requested,
+                    "available": exc.available,
+                    "limit": exc.limit,
+                    "reserved": exc.reserved,
+                    "used": exc.used,
+                }
+                return
+        self.quota_blocked = False
+        self.last_quota_error = None
+        self._build_and_dispatch(batch_index)
+
+    def retry_quota(self) -> dict:
+        """Retry the reservation of the batch that previously got blocked.
+
+        The original batch is retried unchanged (same batch id, same slices);
+        only the budget has hopefully been freed in the meantime.
+        """
+        if self.cancelled:
+            raise HTTPException(status_code=409, detail="run has been cancelled")
+        if self.finished:
+            return {"retried": False, "reason": "run already finished"}
+        if not self.quota_enrolled:
+            return {"retried": False, "reason": "run does not use the sample quota"}
+        if not self.quota_blocked:
+            return {"retried": False, "reason": "no blocked batch to retry"}
+        batch_index = self.batch_index
+        amount = self.current_batch_size()
+        try:
+            quota.reserve(self.run_id, batch_index, amount)
+        except QuotaExceeded as exc:
+            self.last_quota_error = {
+                "reason": "sample_quota_exhausted",
+                "batch_id": batch_index,
+                "requested": exc.requested,
+                "available": exc.available,
+                "limit": exc.limit,
+                "reserved": exc.reserved,
+                "used": exc.used,
+            }
+            raise HTTPException(
+                status_code=503,
+                detail=self.last_quota_error,
+                headers={"Retry-After": "5"},
+            )
+        self.quota_blocked = False
+        self.last_quota_error = None
+        self._build_and_dispatch(batch_index)
+        return {
+            "retried": True,
+            "batch_id": batch_index,
+            "reserved": amount,
+            "shards": [s.public() for s in self.shards],
+        }
+
+    def _build_and_dispatch(self, batch_index: int) -> None:
+        start, _ = dataset.BATCH_BOUNDARIES[batch_index]
         self.shards = []
         for k, (a, b) in enumerate(dataset.BATCH_SHARDS[batch_index]):
             self.shards.append(
@@ -131,11 +218,12 @@ class Run:
 
     def public_state(self) -> dict:
         batch = self.current_batch()
-        return {
+        state = {
             "run_id": self.run_id,
             "num_workers": self.num_workers,
             "active_workers": self.active_workers(),
             "finished": self.finished,
+            "cancelled": self.cancelled,
             "weights": [float(v) for v in self.weights],
             "committed_samples": self.committed_samples,
             "total_samples": dataset.N_SAMPLES,
@@ -160,6 +248,13 @@ class Run:
             },
             "verification": self.verification,
         }
+        if self.quota_enrolled:
+            state["quota"] = quota.run_view(self.run_id)
+            state["quota"]["blocked"] = self.quota_blocked
+            state["quota"]["last_error"] = self.last_quota_error
+        else:
+            state["quota"] = {"enrolled": False}
+        return state
 
 
 # --------------------------------------------------------------------------
@@ -189,6 +284,10 @@ def _maybe_commit(run: Run) -> Optional[dict]:
     run.committed_samples = committed_samples
     for s in run.shards:
         s.status = "committed"
+    # The whole-batch reservation only becomes "used" here, at the single
+    # commit point.  It must happen before the next batch's reservation.
+    if run.quota_enrolled:
+        quota.commit(run.run_id, batch_id)
     run.history.append(
         {
             "batch_id": batch_id,
@@ -200,9 +299,14 @@ def _maybe_commit(run: Run) -> Optional[dict]:
     )
 
     if run.batch_index + 1 < len(dataset.BATCH_BOUNDARIES):
+        # prepare_batch() reserves the next whole batch before dispatching it;
+        # a budget shortfall leaves the run quota_blocked with no shards.
         run.prepare_batch(run.batch_index + 1)
     else:
         run.finished = True
+        if run.quota_enrolled:
+            # A finished job no longer occupies any budget.
+            quota.release_run(run.run_id)
     return run.history[-1]
 
 
@@ -229,10 +333,25 @@ def _validate_report(run: Run, shard: Shard, worker_id: str, attempt: int) -> No
 
 def submit_report(run: Run, payload: dict) -> dict:
     with run.lock:
+        if run.cancelled:
+            # Cancellation won first: every later report is refused, even one
+            # whose slice would otherwise have completed the batch.
+            raise HTTPException(status_code=409, detail="run has been cancelled")
         batch_id = int(payload["batch_id"])
         if batch_id != run.batch_index:
             run.stale_reports += 1
             raise HTTPException(status_code=409, detail="stale batch")
+        if run.quota_blocked:
+            # No slice was ever dispatched for this batch: there is nothing to
+            # report until the reservation retry succeeds.
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "reason": "sample_quota_exhausted",
+                    **(run.last_quota_error or {}),
+                },
+                headers={"Retry-After": "5"},
+            )
         shard = run.shard(str(payload["shard_id"]))
         _validate_report(
             run, shard, str(payload["worker_id"]), int(payload["attempt"])
@@ -280,6 +399,16 @@ def submit_report(run: Run, payload: dict) -> dict:
 
 def set_hold(run: Run, shard_id: str, held: bool) -> dict:
     with run.lock:
+        if run.cancelled:
+            raise HTTPException(status_code=409, detail="run has been cancelled")
+        if run.quota_blocked:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "reason": "sample_quota_exhausted",
+                    **(run.last_quota_error or {}),
+                },
+            )
         shard = run.shard(shard_id)
         if shard.status == "committed":
             raise HTTPException(status_code=409, detail="slice already committed")
@@ -307,9 +436,22 @@ def set_hold(run: Run, shard_id: str, held: bool) -> dict:
 
 def resize_workers(run: Run, count: int) -> dict:
     with run.lock:
+        if run.cancelled:
+            raise HTTPException(status_code=409, detail="run has been cancelled")
         if not 1 <= count <= MAX_WORKERS:
             raise HTTPException(
                 status_code=422, detail=f"num_workers must be 1..{MAX_WORKERS}"
+            )
+        if run.quota_blocked:
+            # No leases exist while blocked; remember the desired pool size so
+            # the retried batch dispatches across it.
+            run.num_workers = count
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "reason": "sample_quota_exhausted",
+                    **(run.last_quota_error or {}),
+                },
             )
         old = set(run.active_workers())
         run.num_workers = count
@@ -333,5 +475,41 @@ def resize_workers(run: Run, count: int) -> dict:
             "committed_batch": None if committed is None else committed["batch_id"],
             "finished": run.finished,
             "weights": [float(v) for v in run.weights],
+            "committed_samples": run.committed_samples,
+        }
+
+
+def cancel_run(run: Run) -> dict:
+    """Cancel a run and release the reservations of its uncommitted batches.
+
+    Batches already committed keep their recorded usage inside the run's
+    history; the run's whole current budget footprint (the open reservation
+    plus any committed usage still attributed to it) is handed back to the
+    pool so blocked jobs can retry.  Cancellation is terminal: later reports,
+    holds, resizes and retries are rejected with 409.
+    """
+    with run.lock:
+        if run.cancelled:
+            return {
+                "cancelled": True,
+                "already_cancelled": True,
+                "released": {"released_reserved": 0, "released_used": 0},
+            }
+        if run.finished:
+            raise HTTPException(status_code=409, detail="run already finished")
+        run.cancelled = True
+        # Drop leases so no shard looks dispatchable anymore.
+        for s in run.shards:
+            if s.status == "assigned":
+                s.status = "pending"
+                s.worker_id = None
+        if run.quota_enrolled:
+            released = quota.release_run(run.run_id)
+        else:
+            released = {"released_reserved": 0, "released_used": 0}
+        return {
+            "cancelled": True,
+            "already_cancelled": False,
+            "released": released,
             "committed_samples": run.committed_samples,
         }
